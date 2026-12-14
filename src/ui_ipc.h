@@ -27,6 +27,7 @@ enum {
 
 #define UIX_USB_CURRENT_SHIFT     8
 #define UIX_USB_SELECT_MANUAL     (1u << 16)
+#define UIX_USB_SELECT_CONNECTED  (1u << 17)
 
 typedef struct {
     int fd; // <0 = 未连接

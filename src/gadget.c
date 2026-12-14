@@ -156,6 +156,25 @@ int gadget_init(void) {
     return skeleton();
 }
 
+static void set_app_serial(uint16_t product) {
+    const char *path = GROOT "/strings/0x409/serialnumber";
+    uint32_t sid[4];
+    char serial[40];
+    int fd = product == 0x0203 ?
+        open("/sys/bus/nvmem/devices/sunxi-sid0/nvmem", O_RDONLY | O_CLOEXEC) : -1;
+    ssize_t n = fd < 0 ? -1 : read(fd, sid, sizeof(sid));
+    if (fd >= 0) close(fd);
+    if (n != (ssize_t)sizeof(sid) || !(sid[0] | sid[1] | sid[2] | sid[3]) ||
+        (sid[0] & sid[1] & sid[2] & sid[3]) == UINT32_MAX) {
+        wfile(path, "\n");
+        return;
+    }
+    /* Keep WebUSB grants tied to the same board as the RAM DFU session. */
+    snprintf(serial, sizeof(serial), "EP-%08x%08x%08x%08x",
+             sid[0], sid[1], sid[2], sid[3]);
+    wfile(path, serial);
+}
+
 int gadget_prepare(const gadget_func_cfg_t *c) {
     char p[256], v[64], target[256];
 
@@ -169,6 +188,7 @@ int gadget_prepare(const gadget_func_cfg_t *c) {
     snprintf(v, sizeof(v), "0x%04X", s_bcd_device++);
     wfile(GROOT "/bcdDevice", v);
     wfile(GROOT "/strings/0x409/product", c->product ? c->product : "Electric Pass");
+    set_app_serial(c->id_product);
 
     snprintf(p, sizeof(p), GROOT "/functions/%s", c->ffs_instance);
     mkdir_q(p);

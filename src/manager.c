@@ -17,6 +17,9 @@
 #ifndef USB_MODE_DIR
 #define USB_MODE_DIR "/root/.epass"
 #endif
+#ifndef QUICK_START_ACTIVE
+#define QUICK_START_ACTIVE "/run/epass-quick-start"
+#endif
 #define USB_MODE_PATH USB_MODE_DIR "/epass_usb_mode"
 #define USB_MODE_TEMP USB_MODE_PATH ".tmp"
 #define USB_FRAME_SAMPLE_MS 250
@@ -45,6 +48,7 @@ static struct {
     bool loss_pending;
     bool gadget_ready;
     bool connected;
+    bool quick_start;
     int last_frame;
     int64_t frame_changed_ms;
     int64_t next_frame_ms;
@@ -169,6 +173,7 @@ static uint32_t current_choice(void) {
 
 static uint32_t usb_select_options(uint32_t current) {
     uint32_t options = M.ask_manual ? UIX_USB_SELECT_MANUAL : 0;
+    if (M.connected) options |= UIX_USB_SELECT_CONNECTED;
     for (uint32_t choice = 0; choice < UIX_USB_CHOICE_COUNT; ++choice)
         if (choice_available(choice)) options |= 1u << choice;
     if (choice_available(current)) options |= 1u << (current + UIX_USB_CURRENT_SHIFT);
@@ -176,7 +181,7 @@ static uint32_t usb_select_options(uint32_t current) {
 }
 
 static void try_ask(void) {
-    if (M.next_ask_ms > now_ms()) return;
+    if (M.quick_start || M.next_ask_ms > now_ms()) return;
     M.next_ask_ms = now_ms() + 2000;
 
     if (ui_ipc_connect(&M.ui) != 0) {
@@ -248,6 +253,10 @@ static int switch_to(usb_func_id_t id) {
         .id_product = ops->id_product,
         .os_desc = ops->needs_os_desc,
     };
+    if (id == USB_FUNC_GREETER && M.quick_start) {
+        cfg.product = "ePass Quick Start";
+        cfg.id_product = 0x0206;
+    }
     if (gadget_prepare(&cfg) != 0) goto fail;
     if (ops->pre_start && ops->pre_start() != 0) goto fail;
 
@@ -275,6 +284,20 @@ fail:
     return -1;
 }
 
+static int resume_greeter(void) {
+    end_ask(true);
+    M.connected = false;
+    disarm_loss_timer();
+    return switch_to(USB_FUNC_GREETER);
+}
+
+static void update_quick_start(void) {
+    bool active = access(QUICK_START_ACTIVE, F_OK) == 0;
+    if (M.quick_start == active) return;
+    M.quick_start = active;
+    if (M.current == USB_FUNC_GREETER) resume_greeter();
+}
+
 /* ---- 模块事件处理 ---- */
 static void on_func_event(const evt_msg_t *m) {
     if (m->gen != M.gen || M.current != m->id) {
@@ -293,9 +316,9 @@ static void on_func_event(const evt_msg_t *m) {
                 M.connected = true;
                 M.last_frame = -1;
                 M.next_frame_ms = 0;
-                M.ask_requested = true;
+                M.ask_requested = !M.quick_start;
                 M.next_ask_ms = 0;
-                if (M.current == USB_FUNC_GREETER && choice_available(M.preferred))
+                if (!M.quick_start && M.current == USB_FUNC_GREETER && choice_available(M.preferred))
                     apply_choice(M.preferred);
             }
             break;
@@ -359,10 +382,7 @@ static void ctl_handler(void *ctx, const char *cmd, char *reply, size_t cap) {
     } else if (strcmp(cmd, "menu") == 0) {
         snprintf(reply, cap, "ERR gadget unavailable");
     } else if (strcmp(cmd, "greeter") == 0 || strcmp(cmd, "resume") == 0) {
-        end_ask(true);
-        M.connected = false;
-        disarm_loss_timer();
-        snprintf(reply, cap, switch_to(USB_FUNC_GREETER) == 0 ? "OK" : "ERR switch failed");
+        snprintf(reply, cap, resume_greeter() == 0 ? "OK" : "ERR switch failed");
     } else if (strncmp(cmd, "select ", 7) == 0) {
         usb_func_id_t id;
         if (!usb_func_by_name(cmd + 7, &id)) {
@@ -395,6 +415,7 @@ int manager_run(const manager_cfg_t *cfg) {
     M.ctl_fd = ctl_sock_open();
     if (M.ctl_fd < 0) return -1;
 
+    update_quick_start();
     if (switch_to(USB_FUNC_GREETER) != 0) {
         log_error("manager: initial greeter failed");
         /* 不退出：留着 ctl 通道，可人工 resume 重试 */
@@ -413,6 +434,7 @@ int manager_run(const manager_cfg_t *cfg) {
             log_error("manager: poll: %s", strerror(errno));
             break;
         }
+        update_quick_start();
         if (pfds[0].revents & POLLIN) {
             evt_msg_t m;
             while (read(M.evt_pipe[0], &m, sizeof(m)) == (ssize_t)sizeof(m))

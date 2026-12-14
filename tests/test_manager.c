@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #define USB_MODE_DIR "."
+#define QUICK_START_ACTIVE "quick-start"
 #include "../src/manager.c"
 
 static int bind_count;
@@ -14,12 +15,14 @@ static uint32_t result_state;
 static uint32_t result_choice;
 static bool fail_mtp;
 static int frame_number = -1;
+static gadget_func_cfg_t prepared;
 
 static int func_start(uf_event_sink_t *sink) { (void)sink; return 0; }
 static void func_stop(void) {}
 
 static const usb_func_ops_t funcs[] = {
-    [USB_FUNC_GREETER] = { .name = "greeter", .start = func_start, .stop = func_stop },
+    [USB_FUNC_GREETER] = { .name = "greeter", .id_product = 0x0205,
+                           .start = func_start, .stop = func_stop },
     [USB_FUNC_MTP] = { .name = "mtp", .ffs_instance = "mtp", .start = func_start, .stop = func_stop },
     [USB_FUNC_EPASS] = { .name = "epass", .start = func_start, .stop = func_stop },
     [USB_FUNC_FIDO] = { .name = "fido", .start = func_start, .stop = func_stop },
@@ -40,6 +43,7 @@ const usb_func_ops_t *usb_func_by_name(const char *name, usb_func_id_t *id) {
 
 int gadget_init(void) { return 0; }
 int gadget_prepare(const gadget_func_cfg_t *cfg) {
+    prepared = *cfg;
     return fail_mtp && cfg->ffs_instance && strcmp(cfg->ffs_instance, "mtp") == 0 ? -1 : 0;
 }
 int gadget_bind_udc(void) { ++bind_count; return 0; }
@@ -89,10 +93,38 @@ static void open_manual_menu(void) {
     assert(strcmp(reply, "OK") == 0 && M.ask_manual);
     try_ask();
     assert(menu_options & UIX_USB_SELECT_MANUAL);
+    assert(!!(menu_options & UIX_USB_SELECT_CONNECTED) == M.connected);
 }
 
 static uint32_t mode_bit(uint32_t choice) {
     return 1u << (UIX_USB_CURRENT_SHIFT + choice);
+}
+
+static void check_quick_start(void) {
+    int fd = open(QUICK_START_ACTIVE, O_CREAT | O_WRONLY, 0600);
+    assert(fd >= 0 && close(fd) == 0);
+    update_quick_start();
+    assert(switch_to(USB_FUNC_GREETER) == 0);
+    assert(prepared.id_product == 0x0206 && strcmp(prepared.product, "ePass Quick Start") == 0);
+
+    bus(UF_EVT_ENABLE);
+    assert(M.connected && !M.ask_requested && M.current == USB_FUNC_GREETER);
+    bus(UF_EVT_DISABLE);
+    on_loss_timeout();
+    bus(UF_EVT_ENABLE);
+    assert(M.connected && !M.ask_requested && M.current == USB_FUNC_GREETER);
+    assert(prepared.id_product == 0x0206);
+
+    assert(unlink(QUICK_START_ACTIVE) == 0);
+    update_quick_start();
+    assert(!M.connected && !M.ask_requested && prepared.id_product == 0x0205);
+    bus(UF_EVT_ENABLE);
+    assert(M.connected && M.ask_requested && M.current == USB_FUNC_EPASS);
+    try_ask();
+    assert(menu_options & mode_bit(UIX_USB_CHOICE_EPASS));
+    answer(UIX_DENIED, 0);
+    assert(M.preferred == UIX_USB_CHOICE_EPASS);
+    assert(resume_greeter() == 0);
 }
 
 int main(void) {
@@ -101,6 +133,9 @@ int main(void) {
     M.timerfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
     assert(M.timerfd >= 0);
     M.suspend_timeout_ms = 2000;
+    M.preferred = UIX_USB_CHOICE_EPASS;
+    check_quick_start();
+    M.preferred = UIX_USB_CHOICE_COUNT;
     load_preference();
     assert(M.preferred == UIX_USB_CHOICE_COUNT);
     assert(switch_to(USB_FUNC_GREETER) == 0);
@@ -108,7 +143,7 @@ int main(void) {
     bus(UF_EVT_ENABLE);
     assert(M.ask_requested && M.current == USB_FUNC_GREETER);
     try_ask();
-    assert(menu_options == 15 && menu_timeout == 60000);
+    assert(menu_options == (15 | UIX_USB_SELECT_CONNECTED) && menu_timeout == 60000);
     answer(UIX_CONFIRMED, UIX_USB_CHOICE_EPASS);
     assert(M.current == USB_FUNC_EPASS && M.preferred == UIX_USB_CHOICE_EPASS);
     M.preferred = UIX_USB_CHOICE_COUNT;
@@ -131,7 +166,8 @@ int main(void) {
     bus(UF_EVT_ENABLE);
     assert(M.ask_requested && M.current == USB_FUNC_EPASS);
     try_ask();
-    assert(menu_options == (15 | mode_bit(UIX_USB_CHOICE_EPASS)) && menu_timeout == 30000);
+    assert(menu_options == (15 | UIX_USB_SELECT_CONNECTED | mode_bit(UIX_USB_CHOICE_EPASS)) &&
+           menu_timeout == 30000);
     int before = bind_count;
     answer(UIX_TIMEOUT, 0);
     assert(bind_count == before && M.current == USB_FUNC_EPASS);
@@ -149,7 +185,7 @@ int main(void) {
     assert(bind_count == before && M.preferred == UIX_USB_CHOICE_CHARGE_ONLY);
     bus(UF_EVT_ENABLE);
     try_ask();
-    assert(menu_options == (15 | mode_bit(UIX_USB_CHOICE_CHARGE_ONLY)));
+    assert(menu_options == (15 | UIX_USB_SELECT_CONNECTED | mode_bit(UIX_USB_CHOICE_CHARGE_ONLY)));
     bus(UF_EVT_DISABLE);
     on_loss_timeout();
     assert(cancel_count == 1 && !M.connected && !M.ask_session);
