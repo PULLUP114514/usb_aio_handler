@@ -50,6 +50,29 @@ static bool set_nonblock(int fd) {
     return fcntl(fd, F_SETFL, fl | O_NONBLOCK) == 0;
 }
 
+static bool drain_pipe_nonblock(int* fd, bool* is_open, uint8_t** dst, size_t* dst_size, size_t max_size) {
+    uint8_t tmp[4096];
+    while (*is_open && *fd >= 0) {
+        ssize_t n = read(*fd, tmp, sizeof(tmp));
+        if (n > 0) {
+            if (!append_limited(dst, dst_size, tmp, (size_t)n, max_size)) {
+                return false;
+            }
+        } else if (n == 0) {
+            close(*fd);
+            *fd = -1;
+            *is_open = false;
+        } else if (errno == EINTR) {
+            continue;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool usb_responder_exec_shell(
     const char* command,
     const usb_responder_shell_exec_options_t* options,
@@ -178,6 +201,23 @@ bool usb_responder_exec_shell(
                 } else if (WIFSIGNALED(status)) {
                     out_result->exit_code = 128 + WTERMSIG(status);
                 }
+                /* 主命令已退出：读尽管道残留后立即收尾，避免后台孙进程占住 FD 永久阻塞。 */
+                if (!drain_pipe_nonblock(&out_pipe[0], &out_open, &out_result->stdout_data,
+                                         &out_result->stdout_size, options->max_stdout) ||
+                    !drain_pipe_nonblock(&err_pipe[0], &err_open, &out_result->stderr_data,
+                                         &out_result->stderr_size, options->max_stderr)) {
+                    goto cleanup;
+                }
+                if (out_pipe[0] >= 0) {
+                    close(out_pipe[0]);
+                    out_pipe[0] = -1;
+                }
+                if (err_pipe[0] >= 0) {
+                    close(err_pipe[0]);
+                    err_pipe[0] = -1;
+                }
+                out_open = false;
+                err_open = false;
             }
         }
     }
