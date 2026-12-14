@@ -56,6 +56,10 @@ add_executable(usb_aio_handler
     src/funcs/epass/crc32.c
 )
 target_include_directories(usb_aio_handler PRIVATE src)
+option(EPASS_OPERATOR_CATALOG "Enable the ePass Next operator catalog protocol" OFF)
+if(EPASS_OPERATOR_CATALOG)
+    target_compile_definitions(usb_aio_handler PRIVATE EPASS_OPERATOR_CATALOG)
+endif()
 target_link_libraries(usb_aio_handler pthread mtp_core fido_core)
 
 add_executable(usbaioctl tools/usbaioctl.c)

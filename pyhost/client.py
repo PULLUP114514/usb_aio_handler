@@ -45,12 +45,15 @@ class UsbResponderClient:
         serial: Optional[str] = None,
         interface: int = 0,
         timeout_ms: int = 300_000,
+        device: Optional[usb.core.Device] = None,
     ) -> None:
-        self._dev = usb.core.find(
-            idVendor=vid,
-            idProduct=pid,
-            custom_match=lambda d: serial is None or d.serial_number == serial,
-        )
+        self._dev = device
+        if self._dev is None:
+            self._dev = usb.core.find(
+                idVendor=vid,
+                idProduct=pid,
+                custom_match=lambda d: serial is None or d.serial_number == serial,
+            )
         if self._dev is None:
             raise RuntimeError(
                 f"未找到设备 vid=0x{vid:04x} pid=0x{pid:04x}" +
@@ -172,6 +175,15 @@ class UsbResponderClient:
     def hello(self) -> Dict[str, str]:
         rid = self._send_frame(P.MSG_HELLO)
         return self._expect_kv(rid)
+
+    def package_command(self, body: bytes) -> bytes:
+        rid = self._send_frame(P.MSG_PACKAGE_MANAGE, body)
+        reply = self._recv_frame()
+        if reply.request_id != rid or reply.type != P.MSG_PACKAGE_MANAGE:
+            if reply.type == P.MSG_ERROR:
+                raise RuntimeError(P.decode_kv(reply.payload).get("message", "package request failed"))
+            raise RuntimeError("软件包回复与请求不符")
+        return reply.payload
 
     def file_put(
         self,
@@ -447,7 +459,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("hello", help="握手，打印 STATUS KV")
 
-    sub.add_parser("devinfo", help="读取设备信息（model/kernel/rootfs/app/存储状态）")
+    sub.add_parser("devinfo", help="读取设备信息（model/platform/arch/kernel/rootfs/app/存储状态）")
 
     sp = sub.add_parser("put", help="上传文件")
     sp.add_argument("local")
@@ -532,6 +544,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             kv = cl.devinfo()
             for k in (
                 "model",
+                "platform",
+                "arch",
                 "kernel",
                 "rootfs",
                 "app",

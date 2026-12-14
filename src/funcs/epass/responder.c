@@ -6,6 +6,9 @@
 #include "io_utils.h"
 #include "protocol.h"
 #include "shell_exec.h"
+#ifdef EPASS_OPERATOR_CATALOG
+#include <epass_operator_client.h>
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -420,6 +423,28 @@ static bool send_error(responder_runtime_t* rt, uint32_t req_id, const char* msg
     kv.value = (char*)msg;
     return send_kv_response(rt, USB_RESPONDER_MSG_ERROR, req_id, &kv, 1);
 }
+
+#ifdef EPASS_OPERATOR_CATALOG
+static bool send_operator_path(responder_runtime_t *rt, const usb_responder_frame_t *request) {
+    size_t len = request->header.payload_len;
+    char path[1916], result[1916];
+    if (!len || len >= sizeof(path) || memchr(request->payload, 0, len))
+        return send_error(rt, request->header.request_id, "invalid operator path");
+    memcpy(path, request->payload, len);
+    path[len] = 0;
+    int err = epass_operator_query(request->header.type == USB_RESPONDER_MSG_PACKAGE_MANAGE ? 3 :
+                                   request->header.type == USB_RESPONDER_MSG_OPERATOR_MANAGE ? 2 :
+                                   request->header.type == USB_RESPONDER_MSG_OPERATOR_THUMBNAIL,
+                                   path, result, sizeof(result));
+    if (err) return send_error(rt, request->header.request_id, strerror(err));
+    usb_responder_frame_t reply = {0};
+    reply.header.type = request->header.type;
+    reply.header.request_id = request->header.request_id;
+    reply.header.payload_len = (uint32_t)strlen(result);
+    reply.payload = (uint8_t *)result;
+    return usb_responder_protocol_write_frame(rt->ep_in_fd, &reply);
+}
+#endif
 
 static bool send_last_error(responder_runtime_t* rt, uint32_t req_id, const char* prefix) {
     char msg[512];
@@ -888,18 +913,18 @@ static bool exec_capture_trim(const char* cmdline, uint32_t timeout_ms, char** o
 }
 
 static bool handle_devinfo(responder_runtime_t* rt, const usb_responder_frame_t* in) {
-    usb_responder_kv_t kvs[10];
+    usb_responder_kv_t kvs[11];
     char* model = NULL;
     char* rootfs = NULL;
     char* app = NULL;
-    char* panel = NULL;
+    char* platform = NULL;
     char kernel_buf[128] = "";
     char sd_mounted_buf[2] = "0";
     char nand_total_buf[32] = "0";
     char nand_free_buf[32] = "0";
     char sd_total_buf[32] = "0";
     char sd_free_buf[32] = "0";
-    struct utsname un;
+    struct utsname un = {0};
     usb_responder_storage_info_t storage;
     bool ok = false;
 
@@ -908,9 +933,8 @@ static bool handle_devinfo(responder_runtime_t* rt, const usb_responder_frame_t*
     if (!read_text_file("/proc/device-tree/model", 4096, &model)) {
         model = strdup("");
     }
-    /* compatible 是 NUL 分隔的列表，按 C 字符串取即第一项（同 S00app pick_app） */
-    if (!read_text_file("/proc/device-tree/panel/compatible", 256, &panel)) {
-        panel = strdup("");
+    if (!read_text_file("/proc/device-tree/srgn,platform", 256, &platform)) {
+        platform = strdup("");
     }
     if (uname(&un) == 0) {
         snprintf(kernel_buf, sizeof(kernel_buf), "%s", un.release);
@@ -918,8 +942,7 @@ static bool handle_devinfo(responder_runtime_t* rt, const usb_responder_frame_t*
     if (!read_text_file("/etc/os-release", 8192, &rootfs)) {
         rootfs = strdup("");
     }
-    /* 版本号 360/720 一致，固定取 app_360——设备树 panel 节点将来可能变，不依赖它 */
-    if (!exec_capture_trim("/root/app_360 version", 3000, &app)) {
+    if (!exec_capture_trim("/run/epass-packages/live/drm_app/app_720 version", 3000, &app)) {
         app = strdup("");
     }
     if (usb_responder_storage_info_read(&storage)) {
@@ -948,15 +971,17 @@ static bool handle_devinfo(responder_runtime_t* rt, const usb_responder_frame_t*
     kvs[7].value = sd_total_buf;
     kvs[8].key = "sd_free_bytes";
     kvs[8].value = sd_free_buf;
-    kvs[9].key = "panel";
-    kvs[9].value = panel ? panel : (char*)"";
+    kvs[9].key = "platform";
+    kvs[9].value = platform ? platform : (char*)"";
+    kvs[10].key = "arch";
+    kvs[10].value = un.machine;
 
-    ok = send_kv_response(rt, USB_RESPONDER_MSG_DEVINFO, in->header.request_id, kvs, 10);
+    ok = send_kv_response(rt, USB_RESPONDER_MSG_DEVINFO, in->header.request_id, kvs, sizeof(kvs) / sizeof(kvs[0]));
 
     free(model);
     free(rootfs);
     free(app);
-    free(panel);
+    free(platform);
     return ok;
 }
 
@@ -1030,6 +1055,13 @@ static bool handle_frame(responder_runtime_t* rt, const usb_responder_frame_t* i
         hello[1].key = "version";
         hello[1].value = "1";
         return send_kv_response(rt, USB_RESPONDER_MSG_STATUS, in->header.request_id, hello, 2);
+#ifdef EPASS_OPERATOR_CATALOG
+    case USB_RESPONDER_MSG_OPERATOR_CATALOG:
+    case USB_RESPONDER_MSG_OPERATOR_THUMBNAIL:
+    case USB_RESPONDER_MSG_PACKAGE_MANAGE:
+    case USB_RESPONDER_MSG_OPERATOR_MANAGE:
+        return send_operator_path(rt, in);
+#endif
     case USB_RESPONDER_MSG_FILE_PUT_BEGIN:
         return handle_file_put_begin(rt, in);
     case USB_RESPONDER_MSG_FILE_PUT_CHUNK:

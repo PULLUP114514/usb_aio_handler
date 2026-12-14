@@ -26,6 +26,7 @@ MSG_FILE_STAT = 18
 MSG_COMMAND_EXEC = 20
 MSG_COMMAND_RESULT = 21
 MSG_DEVINFO = 30
+MSG_PACKAGE_MANAGE = 34
 
 
 def crc32_payload(data: bytes) -> int:

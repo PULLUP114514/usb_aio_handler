@@ -63,6 +63,18 @@ offset  size  field
 
 - `30` `DEVINFO`
 
+### 3.5 Next 干员素材
+
+启用 `EPASS_OPERATOR_CATALOG` 时，`31 OPERATOR_CATALOG` 的 payload 为 UTF-8 的 `/`；
+`32 OPERATOR_THUMBNAIL` 的 payload 为 `/assets/<目录名>` 或 `/sd/assets/<目录名>`。
+请求和成功回复均为原始 UTF-8 字节，无 NUL、换行或 KV 封装。成功回复沿用消息类型，
+内容是可经 FILE_GET 读取的快照或 JPEG 绝对路径。失败返回标准 ERROR。
+
+`33 OPERATOR_MANAGE` 直接传输一项 UTF-8 JSON 请求，成功回复同类型 JSON。板端
+`epass-operators` 处理 begin、keep、prepare、commit、end、export、delete、rescan
+和 poll。prepare 返回隔离的暂存目录与清单文件路径，可用 EPAS 文件操作分块写入。
+commit 校验完整包与 SHA-256；end 或断线租约到期后，原子替换播放索引，发布已成功项。
+
 ## 4. KV payload 编码（用于大部分控制类消息）
 
 很多消息 payload 使用 KV 编码：
@@ -204,10 +216,12 @@ repeat count times:
 1) Host -> `DEVINFO`，无 payload
 2) Device -> `DEVINFO`，KV：
 
-   - `model`：来自 `/proc/device-tree/model`（已裁剪 NUL 与末尾空白）
+   - `model` 来自 `/proc/device-tree/model`，显示 BMC NVS 中的机型名称
+   - `platform` 来自 `/proc/device-tree/srgn,platform`，当前平台为 `srgncity`
+   - `arch` 来自 `uname(2)` 的 `machine`，当前架构为 `riscv64`。主机根据平台与架构判断兼容性，型号只用于显示
    - `kernel`：来自 `uname(2)` 的 `release` 字段
    - `rootfs`：`/etc/os-release` 全文（多行，UTF-8）
-   - `app`：`/root/epass_drm_app version` 的标准输出（trim）
+   - `app`：`/run/epass-packages/live/drm_app/app_720 version` 的标准输出（trim）
    - `sd_mounted`：`1` 表示 `/sd` 当前挂载到 mmc 设备，`0` 表示未挂载或来源不是 mmc
    - `nand_total_bytes` / `nand_free_bytes`：`/` 所在文件系统容量和可用空间，十进制字节数
    - `sd_total_bytes` / `sd_free_bytes`：`/sd` 已挂载到 mmc 时的容量和可用空间；未挂载时为 `0`
@@ -454,3 +468,7 @@ cmake -S . -B build-cursor
 cmake --build build-cursor
 ctest --test-dir build-cursor --output-on-failure
 ```
+
+## ePass Next 软件管理
+
+APP USB 消息 34 的请求和回复均为 UTF-8 JSON。请求交给板端 `epass-packages manage`，包含 `action`。目录请求 `catalog` 返回 `path`，通过原有文件接口读取。使用 `prepare` 和 32 位小写十六进制作业 ID `job`、目标盘 `storage`（`nand` 或 `sd`）获取暂存路径 `stage`。手机请求包含 `scope`，系统更新使用 `system`，独立应用使用 `app`，板端根据 ROM 清单复核归属。上传单个 `.eppk` 后用同一 ID、范围和目标盘发 `plan`、`install` 或 `repair`。移除用 `remove` 加目录 ID `id`，同样先准备目标盘。用 `poll` 加作业 ID 等待 `pending=false`，检查 `error`。板端拒绝换卡前准备的请求。Wi-Fi EFS1 操作 17 使用相同 JSON。
