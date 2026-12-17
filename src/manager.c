@@ -10,6 +10,7 @@
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
@@ -24,6 +25,11 @@
 #define USB_MODE_TEMP USB_MODE_PATH ".tmp"
 #define USB_FRAME_SAMPLE_MS 250
 #define USB_FRAME_MAX_GAP_MS 1000
+#define RETRY_MIN_MS 2000
+#define RETRY_MAX_MS 30000
+#ifndef DISPLAY_LOCK
+#define DISPLAY_LOCK "/run/epass-usb-display.lock"
+#endif
 
 static const usb_func_id_t choice_func[] = {
     [UIX_USB_CHOICE_MTP] = USB_FUNC_MTP,
@@ -47,6 +53,11 @@ static struct {
     int timerfd;
     bool loss_pending;
     bool gadget_ready;
+    int64_t retry_at_ms;
+    int retry_delay_ms;
+    int display_fd;
+    bool display;
+    usb_func_id_t after_display;
     bool connected;
     bool quick_start;
     int last_frame;
@@ -65,6 +76,8 @@ static struct {
         .ui = { .fd = -1 } };
 
 static const char *state_name(void) {
+    if (M.display) return "DISPLAY";
+    if (M.retry_at_ms) return "RETRYING";
     if (M.ask_session) return "ASKING";
     if (M.current < 0) return "NONE";
     return M.current == USB_FUNC_GREETER ? "GREETER" : "ACTIVE";
@@ -242,7 +255,7 @@ static int switch_to(usb_func_id_t id) {
     stop_current();
 
     if (!M.gadget_ready) {
-        if (gadget_init() != 0) return -1;
+        if (gadget_init() != 0) goto retry;
         M.gadget_ready = true;
     }
 
@@ -270,6 +283,8 @@ static int switch_to(usb_func_id_t id) {
         goto fail;
     }
     M.current = (int)id;
+    M.retry_at_ms = 0;
+    M.retry_delay_ms = 0;
     log_info("switch: %s up", ops->name);
     return 0;
 
@@ -280,8 +295,22 @@ fail:
     if (id != USB_FUNC_GREETER) {
         log_info("switch: falling back to greeter");
         switch_to(USB_FUNC_GREETER);
+        return -1;
     }
+retry:
+    end_ask(true);
+    disarm_loss_timer();
+    M.connected = false;
+    M.retry_delay_ms = M.retry_delay_ms ? M.retry_delay_ms * 2 : RETRY_MIN_MS;
+    if (M.retry_delay_ms > RETRY_MAX_MS) M.retry_delay_ms = RETRY_MAX_MS;
+    M.retry_at_ms = now_ms() + M.retry_delay_ms;
+    log_error("switch: gadget unavailable, retry in %d ms", M.retry_delay_ms);
     return -1;
+}
+
+static void retry_greeter(int64_t now) {
+    if (M.retry_at_ms && now >= M.retry_at_ms)
+        switch_to(USB_FUNC_GREETER);
 }
 
 static int resume_greeter(void) {
@@ -365,6 +394,24 @@ static void check_bus_frames(int64_t now) {
     link_lost();
 }
 
+static bool display_locked(void) {
+    if (flock(M.display_fd, LOCK_EX | LOCK_NB) == 0) {
+        flock(M.display_fd, LOCK_UN);
+        return false;
+    }
+    return errno == EWOULDBLOCK;
+}
+
+static void reclaim_display(void) {
+    if (!M.display || flock(M.display_fd, LOCK_EX | LOCK_NB) != 0) return;
+    /* 清残留期间阻止下一次副屏启动，避免误拆新会话。 */
+    if (gadget_cleanup_display() == 0) {
+        M.display = false;
+        switch_to(M.after_display);
+    }
+    flock(M.display_fd, LOCK_UN);
+}
+
 /* ---- ctl 命令 ---- */
 static void ctl_handler(void *ctx, const char *cmd, char *reply, size_t cap) {
     (void)ctx;
@@ -374,13 +421,18 @@ static void ctl_handler(void *ctx, const char *cmd, char *reply, size_t cap) {
         snprintf(reply, cap, "OK state=%s func=%s suspended=%d preferred=%s",
                  state_name(), fn, M.loss_pending ? 1 : 0,
                  choice_available(M.preferred) ? choice_name(M.preferred) : "-");
-    } else if (strcmp(cmd, "menu") == 0 && M.current >= 0) {
+    } else if (M.display) {
+        snprintf(reply, cap, "ERR display busy");
+    } else if (strcmp(cmd, "menu") == 0) {
+        if (M.retry_at_ms) switch_to(USB_FUNC_GREETER);
+        if (M.current < 0) {
+            snprintf(reply, cap, "ERR gadget unavailable");
+            return;
+        }
         M.ask_requested = true;
         M.ask_manual = true;
         M.next_ask_ms = 0;
         snprintf(reply, cap, "OK");
-    } else if (strcmp(cmd, "menu") == 0) {
-        snprintf(reply, cap, "ERR gadget unavailable");
     } else if (strcmp(cmd, "greeter") == 0 || strcmp(cmd, "resume") == 0) {
         snprintf(reply, cap, resume_greeter() == 0 ? "OK" : "ERR switch failed");
     } else if (strncmp(cmd, "select ", 7) == 0) {
@@ -391,7 +443,18 @@ static void ctl_handler(void *ctx, const char *cmd, char *reply, size_t cap) {
             end_ask(true);
             snprintf(reply, cap, switch_to(id) == 0 ? "OK" : "ERR switch failed");
         }
-    } else if (strcmp(cmd, "none") == 0) {
+    } else if (strcmp(cmd, "none") == 0 || strcmp(cmd, "display") == 0) {
+        if (strcmp(cmd, "display") == 0) {
+            if ((M.current < 0 && !M.retry_at_ms) || !display_locked()) {
+                snprintf(reply, cap, "ERR display unavailable");
+                return;
+            }
+            M.after_display = M.current < 0 ? USB_FUNC_GREETER : (usb_func_id_t)M.current;
+            M.display = true;
+        }
+        /* 外接串口在 Host 模式下独占控制器，直到显式 resume/select。 */
+        M.retry_at_ms = 0;
+        M.retry_delay_ms = 0;
         end_ask(true);
         stop_current();
         gadget_teardown_all();
@@ -400,7 +463,7 @@ static void ctl_handler(void *ctx, const char *cmd, char *reply, size_t cap) {
         disarm_loss_timer();
         snprintf(reply, cap, "OK");
     } else {
-        snprintf(reply, cap, "ERR usage: status|menu|greeter|select <func>|none|resume");
+        snprintf(reply, cap, "ERR usage: status|menu|greeter|select <func>|display|none|resume");
     }
 }
 
@@ -412,14 +475,16 @@ int manager_run(const manager_cfg_t *cfg) {
     if (pipe2(M.evt_pipe, O_CLOEXEC | O_NONBLOCK) != 0) return -1;
     M.timerfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
     if (M.timerfd < 0) return -1;
+    M.display_fd = open(DISPLAY_LOCK, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (M.display_fd < 0) return -1;
     M.ctl_fd = ctl_sock_open();
     if (M.ctl_fd < 0) return -1;
 
     update_quick_start();
-    if (switch_to(USB_FUNC_GREETER) != 0) {
-        log_error("manager: initial greeter failed");
-        /* 不退出：留着 ctl 通道，可人工 resume 重试 */
-    }
+    /* 服务重启时，副屏可能仍在运行，也可能只留下未解绑的 gadget。 */
+    M.display = true;
+    M.after_display = USB_FUNC_GREETER;
+    reclaim_display();
 
     while (!M.stop) {
         struct pollfd pfds[3] = {
@@ -440,6 +505,7 @@ int manager_run(const manager_cfg_t *cfg) {
             while (read(M.evt_pipe[0], &m, sizeof(m)) == (ssize_t)sizeof(m))
                 on_func_event(&m);
         }
+        reclaim_display();
         if (pfds[1].revents & POLLIN)
             ctl_sock_process(M.ctl_fd, ctl_handler, NULL);
         if (pfds[2].revents & POLLIN) {
@@ -447,6 +513,7 @@ int manager_run(const manager_cfg_t *cfg) {
             if (read(M.timerfd, &exp, sizeof(exp)) == sizeof(exp))
                 on_loss_timeout();
         }
+        retry_greeter(now_ms());
         check_bus_frames(now_ms());
         if (M.ask_session) {
             on_ask_result();
@@ -460,6 +527,7 @@ int manager_run(const manager_cfg_t *cfg) {
     stop_current();
     gadget_teardown_all();
     ctl_sock_close(M.ctl_fd);
+    close(M.display_fd);
     close(M.timerfd);
     close(M.evt_pipe[0]);
     close(M.evt_pipe[1]);

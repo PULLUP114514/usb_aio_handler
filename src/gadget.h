@@ -16,3 +16,4 @@ int  gadget_bind_udc(void);
 int  gadget_frame_number(void); /* -1 if unavailable */
 void gadget_unbind_udc(void);
 void gadget_teardown_all(void);
+int gadget_cleanup_display(void);

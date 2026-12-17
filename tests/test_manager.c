@@ -1,13 +1,19 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define USB_MODE_DIR "."
 #define QUICK_START_ACTIVE "quick-start"
+#define DISPLAY_LOCK "display.lock"
 #include "../src/manager.c"
 
 static int bind_count;
+static bool fail_bind;
+static bool fail_init;
+static bool cleanup_busy;
+static int cleanups;
 static int cancel_count;
 static uint32_t menu_options;
 static uint32_t menu_timeout;
@@ -41,15 +47,16 @@ const usb_func_ops_t *usb_func_by_name(const char *name, usb_func_id_t *id) {
     return NULL;
 }
 
-int gadget_init(void) { return 0; }
+int gadget_init(void) { return fail_init ? -1 : 0; }
 int gadget_prepare(const gadget_func_cfg_t *cfg) {
     prepared = *cfg;
     return fail_mtp && cfg->ffs_instance && strcmp(cfg->ffs_instance, "mtp") == 0 ? -1 : 0;
 }
-int gadget_bind_udc(void) { ++bind_count; return 0; }
+int gadget_bind_udc(void) { ++bind_count; return fail_bind ? -1 : 0; }
 int gadget_frame_number(void) { return frame_number; }
 void gadget_unbind_udc(void) {}
 void gadget_teardown_all(void) {}
+int gadget_cleanup_display(void) { ++cleanups; return cleanup_busy ? -1 : 0; }
 
 int ui_ipc_connect(ui_ipc_client_t *ui) { (void)ui; return 0; }
 void ui_ipc_disconnect(ui_ipc_client_t *ui) { (void)ui; }
@@ -100,6 +107,87 @@ static uint32_t mode_bit(uint32_t choice) {
     return 1u << (UIX_USB_CURRENT_SHIFT + choice);
 }
 
+static void check_recovery(void) {
+    char reply[128];
+    fail_bind = true;
+    assert(switch_to(USB_FUNC_GREETER) != 0);
+    ctl_handler(NULL, "status", reply, sizeof(reply));
+    assert(strstr(reply, "state=RETRYING func=-"));
+    fail_bind = false;
+    open_manual_menu();
+    assert(M.current == USB_FUNC_GREETER);
+    answer(UIX_DENIED, 0);
+
+    bus(UF_EVT_ENABLE);
+    bus(UF_EVT_SUSPEND);
+    fail_bind = true;
+    assert(switch_to(USB_FUNC_MTP) != 0);
+    assert(!M.connected && !M.loss_pending && !M.ask_requested && M.current < 0);
+    int before = bind_count;
+    retry_greeter(M.retry_at_ms - 1);
+    assert(bind_count == before && M.retry_delay_ms == 2000);
+    for (int i = 0; i < 5; ++i) retry_greeter(M.retry_at_ms);
+    assert(bind_count == before + 5 && M.retry_delay_ms == 30000);
+    fail_bind = false;
+    retry_greeter(M.retry_at_ms);
+    assert(M.current == USB_FUNC_GREETER && !M.retry_at_ms && !M.retry_delay_ms);
+
+    ctl_handler(NULL, "none", reply, sizeof(reply));
+    fail_init = true;
+    ctl_handler(NULL, "resume", reply, sizeof(reply));
+    assert(M.retry_at_ms && M.retry_delay_ms == 2000);
+    ctl_handler(NULL, "menu", reply, sizeof(reply));
+    assert(strcmp(reply, "ERR gadget unavailable") == 0);
+    ctl_handler(NULL, "none", reply, sizeof(reply));
+    fail_init = false;
+    retry_greeter(INT64_MAX);
+    ctl_handler(NULL, "menu", reply, sizeof(reply));
+    assert(strcmp(reply, "ERR gadget unavailable") == 0 && M.current < 0);
+    assert(strcmp(state_name(), "NONE") == 0);
+    ctl_handler(NULL, "resume", reply, sizeof(reply));
+    assert(strcmp(reply, "OK") == 0 && M.current == USB_FUNC_GREETER);
+}
+
+static void check_display(void) {
+    char reply[128];
+    M.display_fd = open(DISPLAY_LOCK, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    assert(M.display_fd >= 0);
+    assert(switch_to(USB_FUNC_EPASS) == 0);
+    ctl_handler(NULL, "display", reply, sizeof(reply));
+    assert(strncmp(reply, "ERR", 3) == 0 && M.current == USB_FUNC_EPASS);
+
+    int ready[2];
+    assert(pipe(ready) == 0);
+    pid_t owner = fork();
+    assert(owner >= 0);
+    if (!owner) {
+        close(ready[0]);
+        int fd = open(DISPLAY_LOCK, O_RDWR);
+        assert(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0);
+        assert(write(ready[1], "x", 1) == 1);
+        for (;;) pause();
+    }
+    close(ready[1]);
+    assert(read(ready[0], reply, 1) == 1);
+    close(ready[0]);
+    ctl_handler(NULL, "display", reply, sizeof(reply));
+    assert(strcmp(reply, "OK") == 0 && M.current < 0);
+    for (int i = 0; i < 10; ++i) reclaim_display();
+    ctl_handler(NULL, "resume", reply, sizeof(reply));
+    assert(strncmp(reply, "ERR", 3) == 0 && cleanups == 0);
+    assert(strcmp(state_name(), "DISPLAY") == 0);
+    assert(kill(owner, SIGKILL) == 0 && waitpid(owner, NULL, 0) == owner);
+    cleanup_busy = true;
+    reclaim_display();
+    assert(M.display && M.current < 0);
+    cleanup_busy = false;
+    reclaim_display();
+    assert(!M.display && M.current == USB_FUNC_EPASS && cleanups == 2);
+    assert(resume_greeter() == 0);
+    close(M.display_fd);
+    assert(unlink(DISPLAY_LOCK) == 0);
+}
+
 static void check_quick_start(void) {
     int fd = open(QUICK_START_ACTIVE, O_CREAT | O_WRONLY, 0600);
     assert(fd >= 0 && close(fd) == 0);
@@ -133,6 +221,8 @@ int main(void) {
     M.timerfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
     assert(M.timerfd >= 0);
     M.suspend_timeout_ms = 2000;
+    check_recovery();
+    check_display();
     M.preferred = UIX_USB_CHOICE_EPASS;
     check_quick_start();
     M.preferred = UIX_USB_CHOICE_COUNT;
@@ -230,6 +320,6 @@ int main(void) {
     assert(M.connected && M.ask_requested && M.current == USB_FUNC_EPASS);
     assert(unlink(USB_MODE_PATH) == 0 && chdir("/") == 0 && rmdir(workdir) == 0);
     close(M.timerfd);
-    puts("PASS: USB mode persistence, reconnect, debounce, manual menu and fallback");
+    puts("PASS: USB mode persistence, reconnect, debounce, menu, fallback and display recovery");
     return 0;
 }

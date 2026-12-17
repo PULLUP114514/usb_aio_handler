@@ -12,6 +12,7 @@
 
 #define CONFIGFS "/sys/kernel/config"
 #define GROOT CONFIGFS "/usb_gadget/g1"
+#define DISPLAY_ROOT CONFIGFS "/usb_gadget/epass-display"
 #define ID_VENDOR "0x1D6B"
 #define MS_VENDOR_CODE "0xcd"
 
@@ -125,6 +126,24 @@ void gadget_teardown_all(void) {
     rmdir(GROOT "/configs/c.1");
     rmdir(GROOT "/strings/0x409");
     rmdir(GROOT);
+}
+
+int gadget_cleanup_display(void) {
+    if (access(DISPLAY_ROOT, F_OK) != 0 && errno == ENOENT) return 0;
+    wfile(DISPLAY_ROOT "/UDC", "\n");
+    if (umount("/dev/ffs-display") < 0 && errno != EINVAL && errno != ENOENT)
+        return -1;
+    rmdir("/dev/ffs-display");
+    unlink(DISPLAY_ROOT "/os_desc/c.1");
+    unlink(DISPLAY_ROOT "/configs/c.1/display");
+    unlink(DISPLAY_ROOT "/configs/c.1/disk");
+    unlink(DISPLAY_ROOT "/configs/c.1/input");
+    rmdir(DISPLAY_ROOT "/functions/ffs.display");
+    rmdir(DISPLAY_ROOT "/functions/mass_storage.disk");
+    rmdir(DISPLAY_ROOT "/functions/hid.input");
+    rmdir(DISPLAY_ROOT "/configs/c.1");
+    rmdir(DISPLAY_ROOT "/strings/0x409");
+    return rmdir(DISPLAY_ROOT);
 }
 
 static int skeleton(void) {
