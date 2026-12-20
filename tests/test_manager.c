@@ -7,6 +7,7 @@
 #define USB_MODE_DIR "."
 #define QUICK_START_ACTIVE "quick-start"
 #define DISPLAY_LOCK "display.lock"
+#define BMC_STATUS_PATH "battery-status"
 #include "../src/manager.c"
 
 static int bind_count;
@@ -215,6 +216,80 @@ static void check_quick_start(void) {
     assert(resume_greeter() == 0);
 }
 
+static void power_status(const char *status) {
+    FILE *f = fopen(BMC_STATUS_PATH, "w");
+    assert(f && fprintf(f, "%s\n", status) > 0 && fclose(f) == 0);
+}
+
+static void check_fido_unplug(void) {
+    M.preferred = UIX_USB_CHOICE_FIDO;
+    bus(UF_EVT_ENABLE);
+    bus(UF_EVT_ENABLE);
+    assert(M.current == USB_FUNC_FIDO);
+    int before = bind_count;
+    int64_t now = 0;
+    frame_number = 42;
+    bus(UF_EVT_SUSPEND);
+    on_loss_timeout();
+    const char *powered[] = { "Full", "Charging", "Not charging", "Unknown", NULL };
+    for (size_t i = 0; i < sizeof(powered) / sizeof(powered[0]); ++i) {
+        if (powered[i]) power_status(powered[i]);
+        else assert(unlink(BMC_STATUS_PATH) == 0);
+        for (int j = 0; j < 16; ++j) check_bus_frames(now += 500);
+        assert(M.connected && bind_count == before && !M.discharge_deadline_ms);
+    }
+    power_status("Discharging");
+    for (int i = 0; i < 9; ++i) check_bus_frames(now += 500);
+    assert(M.connected && M.discharge_deadline_ms);
+    power_status("Full");
+    check_bus_frames(now += 500);
+    assert(!M.discharge_deadline_ms && M.connected);
+    bus(UF_EVT_RESUME);
+    assert(!M.loss_pending && !M.loss_expired);
+
+    /* 没有 FunctionFS 事件时只靠停帧发现拔线。 */
+    for (int i = 0; i < 16; ++i) check_bus_frames(now += 500);
+    assert(M.connected && bind_count == before);
+    power_status("Discharging");
+    check_bus_frames(now += 500);
+    assert(M.discharge_deadline_ms);
+    ++frame_number;
+    check_bus_frames(now += 500);
+    assert(!M.discharge_deadline_ms);
+    for (int i = 0; i < 12; ++i) check_bus_frames(now += 500);
+    assert(M.connected && M.discharge_deadline_ms);
+    check_bus_frames(now += 500);
+    assert(!M.connected && M.current == USB_FUNC_GREETER && bind_count == before + 1);
+
+    bus(UF_EVT_ENABLE);
+    bus(UF_EVT_ENABLE);
+    assert(M.current == USB_FUNC_FIDO && bind_count == before + 2);
+    frame_number = -1;
+    bus(UF_EVT_DISABLE);
+    on_loss_timeout();
+    check_bus_frames(now += 500);
+    assert(M.discharge_deadline_ms);
+    bus(UF_EVT_ENABLE);
+    assert(!M.discharge_deadline_ms && !M.loss_pending);
+    bus(UF_EVT_SUSPEND);
+    on_loss_timeout();
+    check_bus_frames(now += 500);
+    assert(M.discharge_deadline_ms);
+    check_bus_frames(now += 5000);
+    assert(M.connected && M.discharge_deadline_ms > now);
+    assert(switch_to(USB_FUNC_EPASS) == 0);
+    assert(M.loss_pending && !M.loss_expired && !M.discharge_deadline_ms);
+    bus(UF_EVT_ENABLE);
+    assert(!M.loss_pending && M.connected);
+    assert(switch_to(USB_FUNC_FIDO) == 0);
+    bus(UF_EVT_ENABLE);
+    bus(UF_EVT_SUSPEND);
+    on_loss_timeout();
+    for (int i = 0; i < 10; ++i) check_bus_frames(now += 500);
+    assert(!M.connected && M.current == USB_FUNC_GREETER);
+    assert(unlink(BMC_STATUS_PATH) == 0);
+}
+
 int main(void) {
     char workdir[] = "/tmp/epass-usb-mode-test.XXXXXX";
     assert(mkdtemp(workdir) && chdir(workdir) == 0);
@@ -225,6 +300,7 @@ int main(void) {
     check_display();
     M.preferred = UIX_USB_CHOICE_EPASS;
     check_quick_start();
+    check_fido_unplug();
     M.preferred = UIX_USB_CHOICE_COUNT;
     load_preference();
     assert(M.preferred == UIX_USB_CHOICE_COUNT);
@@ -320,6 +396,6 @@ int main(void) {
     assert(M.connected && M.ask_requested && M.current == USB_FUNC_EPASS);
     assert(unlink(USB_MODE_PATH) == 0 && chdir("/") == 0 && rmdir(workdir) == 0);
     close(M.timerfd);
-    puts("PASS: USB mode persistence, reconnect, debounce, menu, fallback and display recovery");
+    puts("PASS: USB mode persistence, FIDO suspend and unplug, reconnect, debounce, menu, fallback and display recovery");
     return 0;
 }

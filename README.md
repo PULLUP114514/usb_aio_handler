@@ -6,6 +6,12 @@ USB FunctionFS 管理器。greeter 收到主机的 `ENABLE` 事件后，启用�
 FunctionFS 判断主机枚举。支持 `/sys/class/udc/<udc>/frame_number` 的内核也检测 USB 帧是否停滞，
 用于处理拔线时未及时上报 FunctionFS 事件的控制器。
 
+FIDO 模式下，主机挂起 HID 时也可能停止发送 USB 帧。收到 `SUSPEND`、`DISABLE`
+或发现帧号停滞后，管理器先等待总线恢复（默认 2 秒）。超时后，只有
+`/sys/class/power_supply/epass-bmc/status` 连续 4.5 秒为 `Discharging` 才回到 greeter。
+外电仍在、读数未知或读取失败时保留 FIDO 并继续检查。收到 `ENABLE` 或 `RESUME`
+会清除待确认状态。此接口来自 BMC 和内核轮询，快速拔插可能不会重新弹出选单。
+
 运行主机端状态机回归测试：
 
 ```sh

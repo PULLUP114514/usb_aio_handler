@@ -25,6 +25,11 @@
 #define USB_MODE_TEMP USB_MODE_PATH ".tmp"
 #define USB_FRAME_SAMPLE_MS 250
 #define USB_FRAME_MAX_GAP_MS 1000
+#ifndef BMC_STATUS_PATH
+#define BMC_STATUS_PATH "/sys/class/power_supply/epass-bmc/status"
+#endif
+/* BMC 和内核各约 2 秒轮询一次，避免把一次 BQ 读取失败当成拔线。 */
+#define POWER_LOSS_CONFIRM_MS 4500
 #define RETRY_MIN_MS 2000
 #define RETRY_MAX_MS 30000
 #ifndef DISPLAY_LOCK
@@ -52,6 +57,8 @@ static struct {
     int ctl_fd;
     int timerfd;
     bool loss_pending;
+    bool loss_expired;
+    int64_t discharge_deadline_ms;
     bool gadget_ready;
     int64_t retry_at_ms;
     int retry_delay_ms;
@@ -111,6 +118,10 @@ static void disarm_loss_timer(void) {
     struct itimerspec its = { 0 };
     timerfd_settime(M.timerfd, 0, &its, NULL);
     M.loss_pending = false;
+    M.loss_expired = false;
+    M.discharge_deadline_ms = 0;
+    M.last_frame = -1;
+    M.next_frame_ms = 0;
 }
 
 /* ---- UIX 会话 ---- */
@@ -239,10 +250,15 @@ static void on_ask_result(void) {
 /* ---- 切换 ---- */
 static void stop_current(void) {
     if (M.current < 0) return;
+    if (M.loss_expired) {
+        disarm_loss_timer();
+        arm_loss_timer();
+    }
     gadget_unbind_udc(); /* 先解绑：阻塞的 ep I/O 拿到 -ESHUTDOWN 才能收线程 */
     usb_func_table[M.current]->stop();
     M.current = -1;
     M.last_frame = -1;
+    M.discharge_deadline_ms = 0;
 }
 
 static int switch_to(usb_func_id_t id) {
@@ -343,8 +359,6 @@ static void on_func_event(const evt_msg_t *m) {
             /* 主动切换功能也会重新枚举，本次插入只询问一次。 */
             if (!M.connected) {
                 M.connected = true;
-                M.last_frame = -1;
-                M.next_frame_ms = 0;
                 M.ask_requested = !M.quick_start;
                 M.next_ask_ms = 0;
                 if (!M.quick_start && M.current == USB_FUNC_GREETER && choice_available(M.preferred))
@@ -375,22 +389,50 @@ static void link_lost(void) {
 
 static void on_loss_timeout(void) {
     if (!M.loss_pending) return;
+    if (M.current == USB_FUNC_FIDO) {
+        M.loss_expired = true;
+        return;
+    }
     log_info("bus inactive for %ums, treating as unplug", M.suspend_timeout_ms);
     link_lost();
+}
+
+static bool bmc_discharging(void) {
+    char status[32];
+    FILE *f = fopen(BMC_STATUS_PATH, "r");
+    if (!f) return false;
+    bool discharging = fgets(status, sizeof(status), f) &&
+                       strcmp(status, "Discharging\n") == 0;
+    fclose(f);
+    return discharging;
 }
 
 static void check_bus_frames(int64_t now) {
     if (!M.connected || M.current < 0 || now < M.next_frame_ms) return;
     int frame = gadget_frame_number();
-    if (frame != M.last_frame || now - M.next_frame_ms >= USB_FRAME_MAX_GAP_MS) {
+    bool gap = now - M.next_frame_ms >= USB_FRAME_MAX_GAP_MS;
+    if (gap) M.discharge_deadline_ms = 0;
+    if (frame != M.last_frame || gap) {
         M.last_frame = frame;
         M.frame_changed_ms = now;
     }
     M.next_frame_ms = now + USB_FRAME_SAMPLE_MS;
-    if (frame < 0 || now - M.frame_changed_ms < M.suspend_timeout_ms) return;
-
     /* MUSB can leave the gadget configured until the host resets it on replug. */
-    log_info("USB frame number stalled for %ums, treating as unplug", M.suspend_timeout_ms);
+    bool stalled = frame >= 0 && now - M.frame_changed_ms >= M.suspend_timeout_ms;
+    if (M.current == USB_FUNC_FIDO) {
+        /* HID 选择性挂起也会停帧。外电仍在或状态未知时，保留端点并继续复查。 */
+        if ((!M.loss_expired && !stalled) || !bmc_discharging()) {
+            M.discharge_deadline_ms = 0;
+            return;
+        }
+        if (!M.discharge_deadline_ms)
+            M.discharge_deadline_ms = now + POWER_LOSS_CONFIRM_MS;
+        if (now < M.discharge_deadline_ms) return;
+        log_info("FIDO bus inactive and external power lost, treating as unplug");
+    } else {
+        if (!stalled) return;
+        log_info("USB frame number stalled for %ums, treating as unplug", M.suspend_timeout_ms);
+    }
     link_lost();
 }
 
