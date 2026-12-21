@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -37,18 +38,19 @@ static bool upload_reserve_ok(usb_responder_upload_session_t* session) {
     return (uint64_t)sv.f_bavail * (uint64_t)sv.f_frsize >= USB_RESPONDER_UPLOAD_RESERVE_BYTES;
 }
 
-static void upload_pace_writeback(usb_responder_upload_session_t* session) {
+static bool upload_pace_writeback(usb_responder_upload_session_t* session) {
     int fd;
     if (!session->fp || fflush(session->fp) != 0) {
-        return;
+        return false;
     }
     fd = fileno(session->fp);
     if (fd < 0 || fsync(fd) != 0) {
-        return;
+        return false;
     }
     /* 落盘后的页已是干净页，主动让内核回收，避免页缓存在小内存机器上膨胀。
      * POSIX_FADV_DONTNEED 在部分 libc 上是 no-op，但关键的 fsync 已经达成目的。 */
     posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    return true;
 }
 
 static void set_file_error(const char* prefix, const char* path) {
@@ -248,16 +250,63 @@ bool usb_responder_storage_info_read(usb_responder_storage_info_t* out) {
     return true;
 }
 
+/* Keep the inode pinned until cleanup or publication. A path may have
+ * been removed and reused, including after an SD mount change. */
+static bool owns_upload(const char *path, int fd) {
+    struct stat file, current;
+    return fd >= 0 && !fstat(fd, &file) && !lstat(path, &current) &&
+           S_ISREG(current.st_mode) && file.st_dev == current.st_dev &&
+           file.st_ino == current.st_ino;
+}
+
+static void discard_upload(usb_responder_upload_session_t *session) {
+    if (session->fp) {
+        if (owns_upload(session->temp_path, fileno(session->fp)))
+            unlink(session->temp_path);
+        fclose(session->fp);
+    }
+    memset(session, 0, sizeof(*session));
+}
+
+static bool open_upload(usb_responder_upload_session_t *session) {
+    const char *slash = strrchr(session->final_path, '/');
+    size_t prefix = (size_t)(slash + 1 - session->final_path);
+    if (prefix + sizeof(".epass-usb-0123456789abcdef") > sizeof(session->temp_path)) {
+        errno = ENAMETOOLONG;
+        return false;
+    }
+    memcpy(session->temp_path, session->final_path, prefix);
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+        unsigned long long random;
+        if (getrandom(&random, sizeof(random), 0) != sizeof(random))
+            return false;
+        snprintf(session->temp_path + prefix, sizeof(session->temp_path) - prefix,
+                 ".epass-usb-%016llx", random);
+        if (!strcmp(session->temp_path, session->final_path)) continue;
+        int fd = open(session->temp_path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0666);
+        if (fd < 0) {
+            if (errno == EEXIST) continue;
+            return false;
+        }
+        session->fp = fdopen(fd, "wb");
+        if (session->fp) return true;
+        int error = errno;
+        if (owns_upload(session->temp_path, fd)) unlink(session->temp_path);
+        close(fd);
+        errno = error;
+        return false;
+    }
+    errno = EEXIST;
+    return false;
+}
+
 void usb_responder_file_abort_all_uploads(usb_responder_file_ops_t* ops) {
     if (!ops) {
         return;
     }
     for (size_t i = 0; i < USB_RESPONDER_MAX_UPLOAD_SESSIONS; ++i) {
         if (ops->sessions[i].used) {
-            if (ops->sessions[i].fp) {
-                fclose(ops->sessions[i].fp);
-            }
-            unlink(ops->sessions[i].temp_path);
+            discard_upload(&ops->sessions[i]);
         }
     }
     memset(ops->sessions, 0, sizeof(ops->sessions));
@@ -309,26 +358,25 @@ bool usb_responder_file_begin_upload(
         usb_responder_set_last_error("relative path too long");
         return false;
     }
-    if (snprintf(session->temp_path, sizeof(session->temp_path), "%s.part", session->final_path) >=
-        (int)sizeof(session->temp_path)) {
-        session->used = false;
-        usb_responder_set_last_error("temp path too long");
-        return false;
+    for (size_t i = 0; i < USB_RESPONDER_MAX_UPLOAD_SESSIONS; ++i) {
+        usb_responder_upload_session_t *other = &ops->sessions[i];
+        if (other != session && other->used &&
+            (!strcmp(session->final_path, other->final_path) ||
+             !strcmp(session->final_path, other->temp_path))) {
+            usb_responder_set_last_error("upload target busy");
+            session->used = false;
+            return false;
+        }
     }
-
-    session->fp = fopen(session->temp_path, "wb");
-    if (!session->fp) {
+    if (!open_upload(session)) {
+        set_file_error("create upload", session->final_path);
         session->used = false;
-        set_file_error("fopen", session->temp_path);
         return false;
     }
     /* 开局就没空间的话直接拒，别等写了 1MB 才发现。 */
     if (!upload_reserve_ok(session)) {
         usb_responder_set_last_error("insufficient storage: keep 5MB free");
-        fclose(session->fp);
-        unlink(session->temp_path);
-        session->fp = NULL;
-        session->used = false;
+        discard_upload(session);
         return false;
     }
     session->transfer_id = transfer_id;
@@ -353,21 +401,21 @@ bool usb_responder_file_append_upload_chunk(
         set_file_error("fwrite", session->temp_path);
         /* 写失败（多半 ENOSPC）后这个会话救不回来了；不清理的话槽会漏光，
          * 16 个之后所有 BEGIN 都报 no free upload session。 */
-        fclose(session->fp);
-        unlink(session->temp_path);
-        memset(session, 0, sizeof(*session));
+        discard_upload(session);
         return false;
     }
     session->bytes_written += size;
     if (session->bytes_written - session->synced_bytes >= USB_RESPONDER_UPLOAD_SYNC_INTERVAL) {
-        upload_pace_writeback(session);
+        if (!upload_pace_writeback(session)) {
+            set_file_error("sync upload", session->temp_path);
+            discard_upload(session);
+            return false;
+        }
         session->synced_bytes = session->bytes_written;
         /* 回写后空闲已是真实值，跌破储备就整段作废，避免把设备写爆。 */
         if (!upload_reserve_ok(session)) {
             usb_responder_set_last_error("insufficient storage: keep 5MB free");
-            fclose(session->fp);
-            unlink(session->temp_path);
-            memset(session, 0, sizeof(*session));
+            discard_upload(session);
             return false;
         }
     }
@@ -385,28 +433,30 @@ bool usb_responder_file_finish_upload(usb_responder_file_ops_t* ops, uint32_t tr
         usb_responder_set_last_error("upload session not found");
         return false;
     }
-    if (session->fp) {
-        FILE* fp = session->fp;
-        /* Set permissions while the original destination is still intact. */
-        if (fflush(fp) || (session->apply_perm && fchmod(fileno(fp), session->file_mode)) ||
-            fsync(fileno(fp))) {
-            set_file_error("prepare upload", session->temp_path);
-            usb_responder_file_abort_upload(ops, transfer_id);
-            return false;
-        }
-        session->fp = NULL;
-        /* fclose 会 flush 末尾缓冲，ENOSPC 可能到这里才暴露；失败不能把残缺
-         * 的 .part rename 成正式文件。 */
-        if (fclose(fp) != 0) {
-            set_file_error("fclose", session->temp_path);
-            unlink(session->temp_path);
-            memset(session, 0, sizeof(*session));
-            return false;
-        }
+    FILE *fp = session->fp;
+    /* Only publish the inode we opened. Keep a descriptor through fclose
+     * so failure cleanup can distinguish a replacement at the old name. */
+    if (!fp || fflush(fp) || (session->apply_perm && fchmod(fileno(fp), session->file_mode)) ||
+        fsync(fileno(fp))) {
+        set_file_error("prepare upload", session->temp_path);
+        discard_upload(session);
+        return false;
     }
-    if (rename(session->temp_path, session->final_path) != 0) {
-        set_file_error("rename", session->final_path);
-        unlink(session->temp_path);
+    int guard = fcntl(fileno(fp), F_DUPFD_CLOEXEC, 0);
+    if (guard < 0) {
+        set_file_error("pin upload", session->temp_path);
+        discard_upload(session);
+        return false;
+    }
+    int error = fclose(fp) ? errno : 0;
+    bool ours = owns_upload(session->temp_path, guard);
+    if (!ours) error = ESTALE;
+    if (!error && rename(session->temp_path, session->final_path)) error = errno;
+    if (error && ours) unlink(session->temp_path);
+    close(guard);
+    if (error) {
+        errno = error;
+        set_file_error("finish upload", session->final_path);
         memset(session, 0, sizeof(*session));
         return false;
     }
@@ -423,12 +473,7 @@ bool usb_responder_file_abort_upload(usb_responder_file_ops_t* ops, uint32_t tra
     if (!session) {
         return false;
     }
-    if (session->fp) {
-        fclose(session->fp);
-        session->fp = NULL;
-    }
-    unlink(session->temp_path);
-    memset(session, 0, sizeof(*session));
+    discard_upload(session);
     return true;
 }
 
