@@ -387,6 +387,13 @@ bool usb_responder_file_finish_upload(usb_responder_file_ops_t* ops, uint32_t tr
     }
     if (session->fp) {
         FILE* fp = session->fp;
+        /* Set permissions while the original destination is still intact. */
+        if (fflush(fp) || (session->apply_perm && fchmod(fileno(fp), session->file_mode)) ||
+            fsync(fileno(fp))) {
+            set_file_error("prepare upload", session->temp_path);
+            usb_responder_file_abort_upload(ops, transfer_id);
+            return false;
+        }
         session->fp = NULL;
         /* fclose 会 flush 末尾缓冲，ENOSPC 可能到这里才暴露；失败不能把残缺
          * 的 .part rename 成正式文件。 */
@@ -402,14 +409,6 @@ bool usb_responder_file_finish_upload(usb_responder_file_ops_t* ops, uint32_t tr
         unlink(session->temp_path);
         memset(session, 0, sizeof(*session));
         return false;
-    }
-    if (session->apply_perm) {
-        if (chmod(session->final_path, session->file_mode) != 0) {
-            set_file_error("chmod", session->final_path);
-            unlink(session->final_path);
-            memset(session, 0, sizeof(*session));
-            return false;
-        }
     }
     memset(session, 0, sizeof(*session));
     return true;
